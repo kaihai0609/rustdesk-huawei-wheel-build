@@ -23,7 +23,7 @@ INPUTS = {
         "3ce62846fe090cb50dc879cd5e89e4429a873a3b18a7d706df718d8c038aa04e",
     ),
     "bridge.zip": (
-        "https://nightly.link/rustdesk/rustdesk/actions/runs/48051958606/bridge-artifact.zip",
+        "https://raw.githubusercontent.com/kaihai0609/rustdesk-huawei-wheel-build/a1de5b8b10bddc745038a79322a2f4e544add7f5/vendor/bridge-artifact-1.5.5.zip",
         "be25c696fb7427b1d8f3f80de2301d10406d2a401d6cc159198f65687a4afa16",
     ),
     "official.apk": (
