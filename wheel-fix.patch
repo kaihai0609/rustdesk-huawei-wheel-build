@@ -1,0 +1,332 @@
+diff --git a/flutter/lib/common.dart b/flutter/lib/common.dart
+index 17dc0fcffec..a3738eee118 100644
+--- a/flutter/lib/common.dart
++++ b/flutter/lib/common.dart
+@@ -39,6 +39,7 @@ import 'desktop/pages/file_manager_page.dart' as desktop_file_manager;
+ import 'desktop/pages/view_camera_page.dart' as desktop_view_camera;
+ import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
+ import 'models/model.dart';
++import 'models/android_mouse_wheel.dart';
+ import 'models/platform_model.dart';
+ 
+ import 'package:flutter_hbb/native/win32.dart'
+@@ -1472,16 +1473,48 @@ String readableFileSize(double size) {
+ /// This will happen in Android AccessibilityService Input
+ /// android can't init dispatching size yet ,see: https://stackoverflow.com/questions/59960451/android-accessibility-dispatchgesture-is-it-possible-to-specify-pressure-for-a
+ /// use this temporary solution until flutter or android fixes the bug
+-class AccessibilityListener extends StatelessWidget {
++class AccessibilityListener extends StatefulWidget {
+   final Widget? child;
+   static final offset = 100;
+ 
+   AccessibilityListener({this.child});
+ 
++  @override
++  State<AccessibilityListener> createState() => _AccessibilityListenerState();
++}
++
++class _AccessibilityListenerState extends State<AccessibilityListener> {
++  final _mouseWheel = AndroidMouseWheel();
++
++  bool _handleMouseWheel(PointerEvent event) {
++    final dpr = View.of(context).devicePixelRatio;
++    // Captured gestures match 32-logical-pixel half-steps rounded in physical pixels.
++    final ticks = _mouseWheel.handle(event,
++        logicalPixelsPerNotch:
++            (AndroidMouseWheel.scrollDistance * dpr / 2).roundToDouble() *
++                2 /
++                dpr);
++    if (ticks == null) return false;
++    for (var i = 0; i < ticks.abs(); i++) {
++      GestureBinding.instance.handlePointerEvent(PointerScrollEvent(
++          timeStamp: event.timeStamp,
++          kind: PointerDeviceKind.mouse,
++          device: event.device,
++          position: _mouseWheel.scrollPosition,
++          scrollDelta:
++              Offset(0, -AndroidMouseWheel.scrollDistance * ticks.sign)));
++    }
++    return true;
++  }
++
+   @override
+   Widget build(BuildContext context) {
++    final offset = AccessibilityListener.offset;
+     return Listener(
++        onPointerHover: _handleMouseWheel,
++        onPointerCancel: _handleMouseWheel,
+         onPointerDown: (evt) {
++          if (_handleMouseWheel(evt)) return;
+           if (evt.size == 1) {
+             GestureBinding.instance.handlePointerEvent(PointerAddedEvent(
+                 pointer: evt.pointer + offset, position: evt.position));
+@@ -1492,6 +1525,7 @@ class AccessibilityListener extends StatelessWidget {
+           }
+         },
+         onPointerUp: (evt) {
++          if (_handleMouseWheel(evt)) return;
+           if (evt.size == 1) {
+             GestureBinding.instance.handlePointerEvent(PointerUpEvent(
+                 pointer: evt.pointer + offset,
+@@ -1502,6 +1536,7 @@ class AccessibilityListener extends StatelessWidget {
+           }
+         },
+         onPointerMove: (evt) {
++          if (_handleMouseWheel(evt)) return;
+           if (evt.size == 1) {
+             GestureBinding.instance.handlePointerEvent(PointerMoveEvent(
+                 pointer: evt.pointer + offset,
+@@ -1510,7 +1545,7 @@ class AccessibilityListener extends StatelessWidget {
+                 position: evt.position));
+           }
+         },
+-        child: child);
++        child: widget.child);
+   }
+ }
+ 
+diff --git a/flutter/lib/models/android_mouse_wheel.dart b/flutter/lib/models/android_mouse_wheel.dart
+new file mode 100644
+index 00000000000..c066ee822f4
+--- /dev/null
++++ b/flutter/lib/models/android_mouse_wheel.dart
+@@ -0,0 +1,60 @@
++import 'package:flutter/gestures.dart';
++
++/// Converts Android wheel input delivered as unknown touch sequences.
++class AndroidMouseWheel {
++  static const scrollDistance = 64.0;
++
++  Offset? _mousePosition;
++  int? _pointer;
++  Offset? _position;
++  double _remainder = 0;
++
++  /// Mouse position to use when dispatching a recognized wheel signal.
++  Offset get scrollPosition => _mousePosition!;
++
++  /// Returns null for unrelated input, otherwise the number of complete notches.
++  int? handle(PointerEvent event,
++      {double logicalPixelsPerNotch = scrollDistance}) {
++    if ((event is PointerHoverEvent || event is PointerUpEvent) &&
++        event.kind == PointerDeviceKind.mouse) {
++      _mousePosition = event.buttons == 0 ? event.position : null;
++      return null;
++    }
++    if (event is PointerDownEvent) {
++      _pointer = null;
++      _position = null;
++      _remainder = 0;
++      if (event.kind != PointerDeviceKind.unknown) {
++        if (event.kind == PointerDeviceKind.mouse) _mousePosition = null;
++        return null;
++      }
++      // Flutter can omit unchanged hovers, so wheel input may follow a stale one.
++      if (event.buttons != kPrimaryButton || event.position != _mousePosition) {
++        return null;
++      }
++      _pointer = event.pointer;
++      _position = event.position;
++      return 0;
++    }
++    if (_pointer == null || event.pointer != _pointer) return null;
++    if (event is PointerUpEvent || event is PointerCancelEvent) {
++      _pointer = null;
++      _position = null;
++      _remainder = 0;
++      return 0;
++    }
++    if (event is! PointerMoveEvent || event.kind != PointerDeviceKind.unknown) {
++      return null;
++    }
++    if (event.position.dx != _position!.dx) {
++      _pointer = null;
++      return null;
++    }
++    _remainder += event.position.dy - _position!.dy;
++    _position = event.position;
++    final notches = _remainder / logicalPixelsPerNotch;
++    final ticks = (notches + notches.sign * 0.000001).truncate();
++    _remainder -= ticks * logicalPixelsPerNotch;
++    return ticks;
++  }
++}
+diff --git a/flutter/test/android_mouse_wheel_test.dart b/flutter/test/android_mouse_wheel_test.dart
+new file mode 100644
+index 00000000000..484d9fba755
+--- /dev/null
++++ b/flutter/test/android_mouse_wheel_test.dart
+@@ -0,0 +1,173 @@
++import 'package:flutter/gestures.dart';
++import 'package:flutter/widgets.dart';
++import 'package:flutter_hbb/common.dart' show AccessibilityListener;
++import 'package:flutter_hbb/models/android_mouse_wheel.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++void main() {
++  testWidgets('wheel signals survive the accessibility listener',
++      (tester) async {
++    const origin = Offset(100, 100);
++    final halfSteps = {
++      1.0: 32.0,
++      1.912500023841858: 31.89542443898239,
++      2.25: 32.0,
++      2.5875: 32.07729468599034,
++      3.5: 32.0,
++    };
++    final signals = <Offset>[];
++    final touches = <PointerDownEvent>[];
++    tester.view.physicalSize = const Size(1600, 1200);
++    addTearDown(tester.view.reset);
++    await tester.pumpWidget(AccessibilityListener(
++      child: Listener(
++        behavior: HitTestBehavior.opaque,
++        onPointerSignal: (event) {
++          if (event is PointerScrollEvent) signals.add(event.scrollDelta);
++        },
++        onPointerDown: (event) {
++          if (event.kind == PointerDeviceKind.touch) touches.add(event);
++        },
++        child: const SizedBox.expand(),
++      ),
++    ));
++    await tester.sendEventToBinding(const PointerAddedEvent(
++        kind: PointerDeviceKind.mouse, position: origin));
++    await tester.sendEventToBinding(const PointerHoverEvent(
++        kind: PointerDeviceKind.mouse, position: origin));
++    for (final sample in halfSteps.entries) {
++      tester.view.devicePixelRatio = sample.key;
++      await tester.pump();
++      final halfStep = sample.value;
++      for (final direction in [1, -1]) {
++        await tester.sendEventToBinding(PointerDownEvent(
++            pointer: 1,
++            kind: PointerDeviceKind.unknown,
++            buttons: kPrimaryButton,
++            size: 1,
++            position: origin));
++        for (final distance in [halfStep, halfStep * 2]) {
++          await tester.sendEventToBinding(PointerMoveEvent(
++              pointer: 1,
++              kind: PointerDeviceKind.unknown,
++              buttons: kPrimaryButton,
++              size: 1,
++              position: origin + Offset(0, distance * direction.toDouble()),
++              delta: Offset(0, halfStep * direction.toDouble())));
++        }
++        await tester.sendEventToBinding(PointerUpEvent(
++            pointer: 1,
++            kind: PointerDeviceKind.unknown,
++            size: 1,
++            position: origin + Offset(0, halfStep * 2 * direction.toDouble())));
++      }
++    }
++    expect(signals, [
++      for (var i = 0; i < halfSteps.length; i++) ...[
++        const Offset(0, -64),
++        const Offset(0, 64),
++      ]
++    ]);
++    expect(touches, isEmpty);
++
++    // Unmatched accessibility input must retain the existing touch workaround.
++    await tester.sendEventToBinding(const PointerDownEvent(
++        pointer: 2,
++        kind: PointerDeviceKind.unknown,
++        buttons: kPrimaryButton,
++        size: 1,
++        position: Offset(300, 100)));
++    await tester.sendEventToBinding(const PointerUpEvent(
++        pointer: 2,
++        kind: PointerDeviceKind.unknown,
++        size: 1,
++        position: Offset(300, 100)));
++    expect(touches, hasLength(1));
++  });
++
++  const start = Offset(400, 600);
++  PointerHoverEvent hover() => const PointerHoverEvent(
++      kind: PointerDeviceKind.mouse,
++      position: start,
++      timeStamp: Duration(milliseconds: 100));
++  PointerDownEvent down(
++          {PointerDeviceKind kind = PointerDeviceKind.unknown,
++          Offset position = start,
++          int milliseconds = 105}) =>
++      PointerDownEvent(
++          pointer: 1,
++          kind: kind,
++          buttons: kPrimaryButton,
++          position: position,
++          timeStamp: Duration(milliseconds: milliseconds));
++  PointerMoveEvent move(double y,
++          {PointerDeviceKind kind = PointerDeviceKind.unknown}) =>
++      PointerMoveEvent(
++          pointer: 1,
++          kind: kind,
++          buttons: kPrimaryButton,
++          position: start + Offset(0, y));
++
++  test(
++      'synthetic half-steps produce one wheel tick per notch in either direction',
++      () {
++    for (final direction in [1, -1]) {
++      final wheel = AndroidMouseWheel();
++      expect(wheel.handle(hover()), isNull);
++      expect(wheel.handle(down()), 0);
++      expect(wheel.handle(move(32.0 * direction)), 0);
++      expect(wheel.handle(move(64.0 * direction)), direction);
++      expect(wheel.handle(move(64.0 * direction)), 0);
++      expect(wheel.handle(move(256.0 * direction)), 3 * direction);
++      expect(wheel.handle(const PointerUpEvent(pointer: 1)), 0);
++      expect(wheel.handle(move(320.0 * direction)), isNull);
++    }
++  });
++
++  test('finger swipes and mouse drags remain outside wheel conversion', () {
++    for (final kind in [PointerDeviceKind.touch, PointerDeviceKind.mouse]) {
++      final wheel = AndroidMouseWheel();
++      wheel.handle(hover());
++      expect(wheel.handle(down(kind: kind)), isNull);
++      expect(wheel.handle(move(64, kind: kind)), isNull);
++    }
++  });
++
++  test('wheel input survives a finger tap without another mouse hover', () {
++    final wheel = AndroidMouseWheel();
++    wheel.handle(hover());
++    expect(wheel.handle(down(kind: PointerDeviceKind.touch)), isNull);
++    expect(
++        wheel.handle(const PointerUpEvent(
++            pointer: 1, kind: PointerDeviceKind.touch, position: start)),
++        isNull);
++    expect(wheel.handle(down()), 0);
++    expect(wheel.handle(move(32)), 0);
++    expect(wheel.handle(move(64)), 1);
++  });
++
++  test(
++      'uses the last mouse position while stationary and stops on cancellation or another down',
++      () {
++    final wheel = AndroidMouseWheel();
++    expect(wheel.handle(down()), isNull);
++    wheel.handle(hover());
++    expect(wheel.handle(down(position: start + const Offset(1, 0))), isNull);
++    wheel.handle(hover());
++    expect(wheel.handle(down(milliseconds: 1627)), 0);
++    expect(wheel.handle(move(64)), 1);
++    expect(wheel.handle(const PointerUpEvent(pointer: 1)), 0);
++    wheel.handle(hover());
++    expect(wheel.handle(down()), 0);
++    expect(wheel.handle(const PointerCancelEvent(pointer: 1)), 0);
++    expect(wheel.handle(move(64)), isNull);
++    wheel.handle(
++        const PointerUpEvent(kind: PointerDeviceKind.mouse, position: start));
++    expect(wheel.handle(down()), 0);
++    expect(wheel.handle(move(64)), 1);
++    wheel.handle(hover());
++    expect(wheel.handle(down()), 0);
++    expect(wheel.handle(const PointerDownEvent(pointer: 2)), isNull);
++    expect(wheel.handle(move(64)), isNull);
++  });
++}

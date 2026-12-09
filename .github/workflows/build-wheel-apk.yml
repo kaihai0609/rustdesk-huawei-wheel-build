@@ -1,0 +1,86 @@
+name: Build Huawei wheel test APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/build-wheel-apk.yml
+      - prepare_build.py
+      - wheel-fix.patch
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      FLUTTER_SUPPRESS_ANALYTICS: "true"
+      DART_SUPPRESS_ANALYTICS: "true"
+      PUB_CACHE: ${{ github.workspace }}/.pub-cache
+      JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - name: Prepare pinned official source and native core
+        run: python3 prepare_build.py prepare
+      - name: Install matching Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2
+        with:
+          flutter-version: "3.24.5"
+          channel: stable
+          cache: true
+      - name: Apply upstream Flutter build compatibility patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_dir="$(dirname "$(dirname "$(command -v flutter)")")"
+          git -C "$sdk_dir" apply "$GITHUB_WORKSPACE/work/rustdesk-1.5.5/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
+          flutter config --no-analytics
+      - name: Resolve locked Dart dependencies
+        working-directory: work/rustdesk-1.5.5/flutter
+        run: flutter pub get --enforce-lockfile
+      - name: Confirm the regression test fails before the runtime patch
+        working-directory: work/rustdesk-1.5.5/flutter
+        shell: bash
+        run: |
+          set -euo pipefail
+          cp lib/common.dart ../../common.patched.dart
+          trap 'cp ../../common.patched.dart lib/common.dart' EXIT
+          cp ../../common.baseline.dart lib/common.dart
+          if flutter test --no-pub --plain-name 'wheel signals survive the accessibility listener' test/android_mouse_wheel_test.dart > ../../baseline-test.log 2>&1; then
+            cat ../../baseline-test.log
+            echo 'Unexpected result: the stock listener passed the regression test.'
+            exit 1
+          fi
+          cat ../../baseline-test.log
+          grep -q 'Expected:' ../../baseline-test.log
+      - name: Test the wheel patch
+        working-directory: work/rustdesk-1.5.5/flutter
+        run: |
+          flutter test --no-pub test/android_mouse_wheel_test.dart
+          dart analyze lib/models/android_mouse_wheel.dart test/android_mouse_wheel_test.dart
+      - name: Build a separate ARM64 test application
+        working-directory: work/rustdesk-1.5.5/flutter
+        run: flutter build apk --release --no-pub --target-platform android-arm64 --split-per-abi --build-name 1.5.5-wheel-test1 --build-number 1000072
+      - name: Verify the APK and preserve its build sources
+        run: python3 prepare_build.py finalize
+      - name: Verify Android signature and application identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          build_tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          "$build_tools/apksigner" verify --verbose --print-certs dist/rustdesk-huawei-wheel-test1-arm64.apk | tee dist/signature.txt
+          "$build_tools/aapt" dump badging dist/rustdesk-huawei-wheel-test1-arm64.apk | tee dist/package.txt
+          grep -q "name='com.carriez.flutter_hbb.wheelfix'" dist/package.txt
+          grep -q "native-code: 'arm64-v8a'" dist/package.txt
+      - name: Upload the test APK and sources
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: rustdesk-huawei-wheel-test1
+          path: dist/
+          retention-days: 30
+          if-no-files-found: error
