@@ -75,9 +75,16 @@ def prepare():
     extract_zip(WORK / "bridge.zip", SOURCE)
     common = SOURCE / "flutter/lib/common.dart"
     shutil.copyfile(common, WORK / "common.baseline.dart")
+    # Isolate git apply from the outer recipe repository's subdirectory prefix.
+    subprocess.run(["git", "init", "--quiet"], cwd=SOURCE, check=True)
     subprocess.run(["git", "apply", "--check", str(ROOT / "wheel-fix.patch")], cwd=SOURCE, check=True)
     subprocess.run(["git", "apply", str(ROOT / "wheel-fix.patch")], cwd=SOURCE, check=True)
     subprocess.run(["git", "apply", "--reverse", "--check", str(ROOT / "wheel-fix.patch")], cwd=SOURCE, check=True)
+    for relative in ("flutter/lib/models/android_mouse_wheel.dart", "flutter/test/android_mouse_wheel_test.dart"):
+        if not (SOURCE / relative).is_file():
+            raise RuntimeError("Wheel patch did not create " + relative)
+    if common.read_bytes() == (WORK / "common.baseline.dart").read_bytes():
+        raise RuntimeError("Wheel patch did not modify the runtime listener")
 
     with zipfile.ZipFile(WORK / "official.apk") as apk:
         for library in ("librustdesk.so", "libc++_shared.so"):
@@ -132,7 +139,7 @@ def finalize():
     shutil.copyfile(apk_path, output)
     shutil.copyfile(WORK / "input-manifest.json", DIST / "input-manifest.json")
     shutil.copyfile(WORK / "baseline-test.log", DIST / "baseline-test.log")
-    excluded = ("flutter/build/", "flutter/.dart_tool/", "flutter/android/.gradle/", "flutter/android/app/src/main/jniLibs/")
+    excluded = (".git/", "flutter/build/", "flutter/.dart_tool/", "flutter/android/.gradle/", "flutter/android/app/src/main/jniLibs/")
     with zipfile.ZipFile(DIST / "rustdesk-wheel-test1-build-sources.zip", "w", zipfile.ZIP_DEFLATED) as archive:
         for file in sorted(SOURCE.rglob("*")):
             if not file.is_file():
